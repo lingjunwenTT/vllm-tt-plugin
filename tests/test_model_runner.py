@@ -11,7 +11,12 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    GrammarOutput,
+    NewRequestData,
+    SchedulerOutput,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -85,6 +90,7 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
         max_num_blocks_per_req=MAX_MODEL_LEN // BLOCK_SIZE,
         supports_stage_inputs=False,
         supports_prefill_next_token_ids=False,
+        request_specific_rope=False,
         model_config=SimpleNamespace(is_multimodal_model=False),
         check_perform_device_sampling=lambda **_: False,
         _block_tables_per_layer=lambda _: None,
@@ -107,6 +113,7 @@ def _fake_runner(batch: InputBatch, request: CachedRequestState) -> SimpleNamesp
         "_decode_device_sampled",
         "_reset_spec_state_for_prefill",
         "_spec_grammar_rows_per_request",
+        "_first_tokens_run_as_decode",
     ):
         setattr(runner, name, getattr(TTModelRunner, name).__get__(runner))
     return runner
@@ -194,6 +201,32 @@ def _prepare(runner, *rows):
         num_output_tokens=[o for *_, o in rows],
     )
     return TTModelRunner._prepare_model_inputs(runner, out, None)
+
+
+def _new_request_step(request: CachedRequestState, mm_features=()) -> SchedulerOutput:
+    """A step that schedules ``request`` as a new request, for one token."""
+    out = SchedulerOutput.make_empty()
+    out.num_scheduled_tokens = {request.req_id: 1}
+    out.total_num_scheduled_tokens = 1
+    out.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=request.req_id,
+            prompt_token_ids=request.prompt_token_ids,
+            mm_features=list(mm_features),
+            sampling_params=request.sampling_params,
+            pooling_params=None,
+            block_ids=request.block_ids,
+            num_computed_tokens=request.num_computed_tokens,
+            lora_request=None,
+        )
+    ]
+    return out
+
+
+def _prepare_new(runner):
+    """Run _prepare_model_inputs with the runner's request "r" scheduled as new."""
+    step = _new_request_step(runner.requests["r"])
+    return TTModelRunner._prepare_model_inputs(runner, step, None)
 
 
 # endregion Test helpers
@@ -514,6 +547,69 @@ def test_structured_decode_build_captures_expected_grammar_request_ids():
     assert model_input.grammar_bitmask == [None]
     assert model_input.structured_output_req_ids == frozenset({"r"})
     assert model_input.defer_device_sampling is True
+
+
+def test_new_request_with_only_its_last_prompt_token_left_builds_decode_input():
+    """Every earlier prompt token's KV is already there (a KV connector delivered
+    it, or the prefix cache held it), so the last prompt token is one decode step.
+    No prefill ran for the request, so the step also gives it a state slot."""
+    batch, request = _batch_with_one_request(8, 0, num_computed_tokens=7)
+    runner = _fake_runner(batch, request)
+    slot_calls = []
+    runner._alloc_prefill_state_slots = lambda ids: slot_calls.append(("alloc", ids))
+    runner._decode_state_slot_remap = lambda ids: slot_calls.append(("remap", ids))
+
+    model_input = _prepare_new(runner)
+
+    assert model_input.prompt_lens is None
+    assert model_input.input_positions.tolist() == [7] + [-1] * (MAX_NUM_SEQS - 1)
+    assert model_input.input_tokens[0, 0] == batch.token_ids_cpu[0, 7]
+    assert slot_calls == [("alloc", ["r"]), ("remap", ["r"])]
+
+
+@pytest.mark.parametrize(
+    "prompt_len, output_len, num_computed_tokens",
+    [
+        pytest.param(8, 0, 0, id="nothing-cached"),
+        pytest.param(8, 0, 6, id="two-prompt-tokens-left"),
+        pytest.param(1, 0, 0, id="one-token-prompt-with-no-prefix"),
+        pytest.param(8, 2, 7, id="resumed-with-outputs-to-replay"),
+    ],
+)
+def test_new_request_with_more_than_one_token_left_stays_prefill(
+    prompt_len: int, output_len: int, num_computed_tokens: int
+):
+    batch, request = _batch_with_one_request(
+        prompt_len, output_len, num_computed_tokens
+    )
+
+    model_input = _prepare_new(_fake_runner(batch, request))
+
+    assert model_input.prompt_lens is not None
+
+
+@pytest.mark.parametrize(
+    "runner_attrs, mm_features",
+    [
+        pytest.param({"_output_tokens_per_step": 16}, (), id="block-output-model"),
+        pytest.param({"_num_speculative_tokens": 2}, (), id="speculative-decoding"),
+        pytest.param({"request_specific_rope": True}, (), id="per-request-rope"),
+        pytest.param({}, ("image",), id="multimodal-request"),
+    ],
+)
+def test_last_prompt_token_stays_prefill_where_prefill_owns_request_state(
+    runner_attrs: dict, mm_features: tuple
+):
+    """These need what only the prefill path sets up for a request, so the last
+    prompt token of a new request stays prefill work for them."""
+    batch, request = _batch_with_one_request(8, 0, num_computed_tokens=7)
+    runner = _fake_runner(batch, request)
+    for name, value in runner_attrs.items():
+        setattr(runner, name, value)
+
+    assert not TTModelRunner._first_tokens_run_as_decode(
+        runner, _new_request_step(request, mm_features)
+    )
 
 
 def test_final_one_token_prompt_chunk_stays_prefill():

@@ -158,6 +158,7 @@ def _fake_runner(
         "_spec_decode_rows",
         "_reset_spec_state_for_prefill",
         "_spec_grammar_rows_per_request",
+        "_first_tokens_run_as_decode",
         "_forget_finished_spec_state",
         "_structured_drafts",
         "_pending_min_tokens",

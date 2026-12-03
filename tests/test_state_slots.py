@@ -333,6 +333,20 @@ def test_a_decoding_request_without_a_slot_raises():
         _decode(r, ["A", "GHOST"])
 
 
+def test_a_request_entering_decode_without_a_prefill_takes_a_free_slot():
+    """A request whose first step is a decode (only its last prompt token was left
+    to compute) is given a slot the same way a prefill is, and the decode remap
+    then keeps a live off-batch request's slot out of its way."""
+    r = _runner()
+    _prefill(r, ["A"])
+    _decode(r, ["A"])
+
+    # A is live but not scheduled this step; B arrives alone, at row 0.
+    assert _prefill(r, ["B"]) == [1], "row 0 is A's slot, so B takes the next free one"
+    assert _decode(r, ["B"])[:2] == [1, 0]
+    assert r._req_state_slot == {"A": 1, "B": 0}
+
+
 def test_cancelling_an_older_request_keeps_a_reused_slots_live_session():
     """Slot movement + slot REUSE + cancelling the older request (#118 finding 1).
 

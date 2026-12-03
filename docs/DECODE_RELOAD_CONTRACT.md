@@ -98,6 +98,12 @@ the transition so the next device-sampling decode rebuilds sampling state from
 authoritative parameters. Continuing requests that move during the same
 transition are still represented by `slot_remap`.
 
+A new request with only its last prompt token left to compute starts with a
+decode step and no prefill (see [Scheduling](SCHEDULING.md)). It takes a free
+slot the way a prefill does, and that decode step is always such a transition:
+it reloads its inputs from the host and rebuilds sampling state, which is all
+the state a model eligible for this path keeps per request.
+
 ## Modes
 
 - **Host sampling:** tt-metal returns logits and vLLM selects the token. Host

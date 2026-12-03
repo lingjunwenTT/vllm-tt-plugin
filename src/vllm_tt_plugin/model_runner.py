@@ -2655,6 +2655,45 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
             input_tokens, input_positions, accepted_counts=accepted_counts
         )
 
+    def _first_tokens_run_as_decode(self, scheduler_output: SchedulerOutput) -> bool:
+        """Whether this step only computes the last prompt token of new requests.
+
+        The KV of every earlier prompt token of such a request is already in its
+        blocks: a KV connector delivered it, or the prefix cache held it. Its last
+        prompt token is then exactly a decode step, token ``prompt_len - 1`` in and
+        the first output token out, where the prefill program would recompute up
+        to a whole block of tokens.
+
+        Returns
+        -------
+        bool
+            True when every scheduled request is new, text only, has nothing to
+            replay, and has exactly one uncomputed prompt token after a cached
+            prefix. False on models where prefill owns state a decode step needs:
+            block output, speculative decoding, and per-request rope.
+        """
+        new_reqs = scheduler_output.scheduled_new_reqs
+        if not new_reqs or scheduler_output.scheduled_cached_reqs.req_ids:
+            return False
+        if (
+            self._output_tokens_per_step != 1
+            or self._num_speculative_tokens
+            or self.request_specific_rope
+        ):
+            return False
+        batch = self.input_batch
+        for new_req in new_reqs:
+            row = batch.req_id_to_index[new_req.req_id]
+            prompt_len = batch.num_prompt_tokens[row]
+            num_computed = batch.num_computed_tokens_cpu[row]
+            if (
+                new_req.mm_features
+                or batch.num_tokens[row] != prompt_len
+                or not 0 < num_computed == prompt_len - 1
+            ):
+                return False
+        return True
+
     def _prepare_model_inputs(
         self,
         scheduler_output: SchedulerOutput,
@@ -2775,7 +2814,8 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         has_chunked_continuation = any(
             _is_still_prefilling(req_id) for req_id in cached_reqs.req_ids
         )
-        is_prompt = (
+        first_tokens_as_decode = self._first_tokens_run_as_decode(scheduler_output)
+        is_prompt = not first_tokens_as_decode and (
             len(scheduler_output.scheduled_new_reqs) > 0 or has_chunked_continuation
         )
         sample_params = input_batch.sampling
@@ -3138,6 +3178,14 @@ class TTModelRunner(KVConnectorModelRunnerMixin):
         if is_prompt:
             prefill_empty_slots = self._alloc_prefill_state_slots(row_req_ids)
         else:
+            if first_tokens_as_decode:
+                # No prefill ran for these requests, so none has a slot yet.
+                self._alloc_prefill_state_slots(row_req_ids)
+                logger.info(
+                    "First token of %s runs as a decode step at position %s",
+                    row_req_ids,
+                    input_positions[: len(row_req_ids)].tolist(),
+                )
             # Advances the ownership map to the post-gather layout, so the returned
             # remap has to reach the device: dropping it would leave the map claiming
             # a move that never happened.

@@ -91,6 +91,15 @@ The current TT scheduler enforces one important rule: no mixed prefill+decode
 batch. A chunked prefill stays on the prefill side of that split, so its
 continuations are scheduled by prefill steps only.
 
+One prefill step is run by the decode program. When every request in the step
+is new, text only, and has exactly one prompt token left to compute after a
+cached prefix, the runner builds the step as a decode step: token
+`prompt_len - 1` in, first output token out. This is the usual first step of a
+request whose prompt KV arrived through a KV connector, where the prefill
+program would recompute up to a whole block of tokens. The scheduler still
+counts the step as a prefill step. Block-output models, speculative decoding
+and models with per-request rope state keep the prefill program.
+
 So each TT scheduling step picks one of:
 
 - prefill-only
