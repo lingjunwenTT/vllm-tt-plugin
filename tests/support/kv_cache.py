@@ -105,15 +105,14 @@ class Cluster(NamedTuple):
     banks
         By ttnn device ID, what ``ttnn.cluster.get_dram_bank_table`` returns.
     dmabufs
-        By ``(device ID, bank ID)``, the ``fd``, ``address`` and ``size`` that
-        ``ttnn.experimental.export_dram_bank_dmabuf`` returned, until
-        ``release_dram_bank_address_range`` gets that address back. The fd is a real
-        one, so a test can see it closed.
+        By ``(device ID, bank ID)``, the
+        ``ttnn._ttnn.operations.experimental.DramBankDmabuf`` made for it, with its ``fd``, ``address``, ``size`` and ``close``, until
+        it is closed. The fd is a real one, so a test can see it closed.
     """
 
     cards: dict[int, int]
     banks: dict[int, list[dict[str, int]]]
-    dmabufs: dict[tuple[int, int], dict[str, int]]
+    dmabufs: dict[tuple[int, int], SimpleNamespace]
 
 
 def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
@@ -157,26 +156,21 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         raising=False,
     )
 
-    def export(device_id: int, bank_id: int) -> dict[str, int]:
-        bank = {
-            "fd": os.open(os.devnull, os.O_RDONLY),
-            "address": (0x7000 + device_id * BANKS + bank_id) << 32,
-            "size": cluster.banks[device_id][bank_id]["bank_size"],
-        }
+    def export(device_id: int, bank_id: int) -> SimpleNamespace:
+        def close() -> None:
+            os.close(bank.fd)
+            del cluster.dmabufs[device_id, bank_id]
+
+        bank = SimpleNamespace(
+            fd=os.open(os.devnull, os.O_RDONLY),
+            address=(0x7000 + device_id * BANKS + bank_id) << 32,
+            size=cluster.banks[device_id][bank_id]["bank_size"],
+            close=close,
+        )
         cluster.dmabufs[device_id, bank_id] = bank
         return bank
 
-    def release(address: int, size: int) -> None:
-        (key,) = [
-            key
-            for key, bank in cluster.dmabufs.items()
-            if (bank["address"], bank["size"]) == (address, size)
-        ]
-        del cluster.dmabufs[key]
-
-    for name, fake in (
-        ("export_dram_bank_dmabuf", export),
-        ("release_dram_bank_address_range", release),
-    ):
-        monkeypatch.setattr(ttnn.experimental, name, fake, raising=False)
+    monkeypatch.setattr(
+        ttnn._ttnn.operations.experimental, "DramBankDmabuf", export, raising=False
+    )
     return cluster
