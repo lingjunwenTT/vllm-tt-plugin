@@ -6,9 +6,11 @@
 compare bytes without a device. It reports the buffer facts a DRAM layout reads
 (address, page size, device IDs, memory config) as an interleaved DRAM tensor.
 ``fake_cluster`` replaces the cluster facts ttnn reports for those devices:
-their cards and DRAM bank tables.
+their cards and DRAM bank tables, and the dma-bufs ttnn exports for their
+banks.
 """
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -102,17 +104,22 @@ class Cluster(NamedTuple):
         ``chips_with_mmio``.
     banks
         By ttnn device ID, what ``ttnn.cluster.get_dram_bank_table`` returns.
+    dmabufs
+        By ``(device ID, bank ID)``, the
+        ``ttnn._ttnn.operations.experimental.DramBankDmabuf`` made for it, with its ``fd``, ``address``, ``size`` and ``close``, until
+        it is closed. The fd is a real one, so a test can see it closed.
     """
 
     cards: dict[int, int]
     banks: dict[int, list[dict[str, int]]]
+    dmabufs: dict[tuple[int, int], SimpleNamespace]
 
 
 def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
     """Devices 0 to 3 on cards 10 to 13, each with 8 banks at distinct bases.
 
     The returned ``Cluster`` is live: a test that changes it changes what ttnn
-    reports.
+    reports, and it records the dma-bufs ttnn exports.
     """
     cluster = Cluster(
         cards={device: 10 + device for device in range(4)},
@@ -129,6 +136,7 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
             ]
             for device in range(4)
         },
+        dmabufs={},
     )
 
     def descriptor() -> str:
@@ -146,5 +154,23 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         "get_dram_bank_table",
         lambda device_id: cluster.banks[device_id],
         raising=False,
+    )
+
+    def export(device_id: int, bank_id: int) -> SimpleNamespace:
+        def close() -> None:
+            os.close(bank.fd)
+            del cluster.dmabufs[device_id, bank_id]
+
+        bank = SimpleNamespace(
+            fd=os.open(os.devnull, os.O_RDONLY),
+            address=(0x7000 + device_id * BANKS + bank_id) << 32,
+            size=cluster.banks[device_id][bank_id]["bank_size"],
+            close=close,
+        )
+        cluster.dmabufs[device_id, bank_id] = bank
+        return bank
+
+    monkeypatch.setattr(
+        ttnn._ttnn.operations.experimental, "DramBankDmabuf", export, raising=False
     )
     return cluster

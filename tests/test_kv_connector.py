@@ -8,8 +8,11 @@ a fake NIXL agent that records the card memory it registers and the
 descriptors it prepares.
 """
 
+import os
 import threading
+import time
 from collections import deque
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 
@@ -50,6 +53,8 @@ from vllm_tt_plugin.kv_layout import KVLayout, KVPart
 from vllm_tt_plugin.model_runner import TTModelRunner
 from vllm_tt_plugin.platform import (
     TTPlatform,
+    _install_tt_nixl_chunked_push_patch,
+    _install_tt_nixl_dmabuf_backend_patch,
     _install_tt_nixl_dram_registration_patch,
     _install_tt_nixl_single_rank_patch,
 )
@@ -412,14 +417,67 @@ class TestKVDramRegistration:
         _initialize_kv_cache([["not", "a", "kv", "cache"]])
 
 
-class FakeNixlAgent:
-    """Stands in for NIXL's agent, ``nixl._api.nixl_agent``.
-
-    It records the memory a connector worker registers and the descriptor lists
-    it prepares, and moves no bytes.
+class FakeNixlConfig:
+    """Stands in for NIXL's agent config, ``nixl._api.nixl_agent_config``.
 
     Attributes
     ----------
+    backends
+        The backends the agent creates by itself.
+    num_threads
+        The thread count the agent gives those backends.
+    """
+
+    def __init__(self, backends=("UCX",), num_threads=0, capture_telemetry=False):
+        self.backends = list(backends)
+        self.num_threads = num_threads
+
+
+@dataclass
+class FakeTransfer:
+    """A transfer a ``FakeNixlAgent`` was asked to start.
+
+    Attributes
+    ----------
+    operation
+        ``"WRITE"`` or ``"READ"``.
+    to
+        Name of the remote agent.
+    local, remote
+        Indices into the local and the remote prepared descriptor list.
+    notif
+        What the remote agent is told when the transfer ends; empty for
+        nothing.
+    polls_left
+        How many more ``check_xfer_state`` calls answer ``"PROC"``.
+    done
+        Whether ``check_xfer_state`` has answered ``"DONE"``.
+    """
+
+    operation: str
+    to: str
+    local: list[int]
+    remote: list[int]
+    notif: bytes
+    polls_left: int = 0
+    done: bool = False
+
+
+class FakeNixlAgent:
+    """Stands in for NIXL's agent, ``nixl._api.nixl_agent``.
+
+    It records its backends, the memory a connector worker registers, the
+    descriptor lists it prepares and the transfers it is asked for. It moves
+    no bytes; notifications do reach the other fake agent.
+
+    Attributes
+    ----------
+    agents
+        Every agent by name, so one can notify another. The ``fake_nixl``
+        fixture empties it.
+    backends
+        Per backend, the parameters ``create_backend`` got; none for a backend
+        the agent created by itself, from its config.
     registered
         Per ``register_memory`` call still registered, the ``(ranges,
         mem_type)`` given to ``get_reg_descs``.
@@ -427,12 +485,34 @@ class FakeNixlAgent:
         Per agent name, the last ``prep_xfer_dlist`` rows ``(address, bytes,
         device ID, stride, count)`` and memory type. The local agent is
         ``"NIXL_INIT_AGENT"``; a remote one is named by its metadata.
+    transfers
+        Every transfer ``make_prepped_xfer`` made, oldest first.
+    polls_until_done
+        How many ``check_xfer_state`` calls a new transfer answers ``"PROC"``
+        to before it ends.
+    fail_transfers
+        Whether ``check_xfer_state`` answers ``"ERR"``.
     """
 
-    def __init__(self, name: str, config=None):
+    agents: dict[str, "FakeNixlAgent"] = {}
+
+    def __init__(self, name: str, config: FakeNixlConfig):
         self.name = name
+        self.agents[name] = self
+        self.backends: dict[str, dict[str, str]] = {
+            backend: {} for backend in config.backends
+        }
         self.registered: list[tuple[list, str]] = []
         self.prepared: dict[str, tuple[list[list[int]], str]] = {}
+        self.transfers: list[FakeTransfer] = []
+        self.polls_until_done = 0
+        self.fail_transfers = False
+        self._dlist_agents: list[str] = []
+        self._notifs: dict[str, list[bytes]] = {}
+        self._notifs_lock = threading.Lock()
+
+    def create_backend(self, backend: str, params: dict[str, str]) -> None:
+        self.backends[backend] = params
 
     def get_agent_metadata(self) -> bytes:
         return self.name.encode()
@@ -454,13 +534,64 @@ class FakeNixlAgent:
 
     def prep_xfer_dlist(self, agent_name: str, descs: np.ndarray, mem_type: str):
         self.prepared[agent_name] = (descs.tolist(), mem_type)
-        return len(self.prepared)
+        self._dlist_agents.append(agent_name)
+        return len(self._dlist_agents) - 1
 
     def release_dlist_handle(self, handle) -> None:
         pass
 
     def release_xfer_handle(self, handle) -> None:
         pass
+
+    def send_notif(self, agent_name: str, notif_msg: bytes) -> None:
+        receiver = self.agents[agent_name]
+        with receiver._notifs_lock:
+            receiver._notifs.setdefault(self.name, []).append(notif_msg)
+
+    def get_new_notifs(self) -> dict[str, list[bytes]]:
+        with self._notifs_lock:
+            notifs, self._notifs = self._notifs, {}
+        return notifs
+
+    def make_prepped_xfer(
+        self,
+        operation,
+        local_side,
+        local_indices,
+        remote_side,
+        remote_indices,
+        notif_msg: bytes = b"",
+    ) -> FakeTransfer:
+        transfer = FakeTransfer(
+            operation,
+            self._dlist_agents[remote_side],
+            [int(i) for i in local_indices],
+            [int(i) for i in remote_indices],
+            notif_msg,
+            self.polls_until_done,
+        )
+        self.transfers.append(transfer)
+        return transfer
+
+    def transfer(self, handle: FakeTransfer) -> str:
+        return "PROC"
+
+    def check_xfer_state(self, handle: FakeTransfer) -> str:
+        """As NIXL does, notify the remote agent when the ended transfer is seen."""
+        if self.fail_transfers:
+            return "ERR"
+        if handle.polls_left:
+            handle.polls_left -= 1
+            return "PROC"
+        if not handle.done and handle.notif:
+            self.send_notif(handle.to, handle.notif)
+        handle.done = True
+        return "DONE"
+
+    def get_xfer_telemetry(self, handle: FakeTransfer) -> SimpleNamespace:
+        return SimpleNamespace(
+            xferDuration=0, postDuration=0, totalBytes=0, descCount=len(handle.local)
+        )
 
 
 @pytest.fixture
@@ -469,21 +600,27 @@ def fake_nixl(monkeypatch) -> None:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
     monkeypatch.setattr(base_worker, "NixlWrapper", FakeNixlAgent)
-    monkeypatch.setattr(base_worker, "nixl_agent_config", None)
+    monkeypatch.setattr(base_worker, "nixl_agent_config", FakeNixlConfig)
+    monkeypatch.setattr(FakeNixlAgent, "agents", {})
 
 
-def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
-    """A worker-side NixlConnector for one attention layer, as a server builds it.
+def _nixl_connector(
+    kv_role: str = "kv_producer",
+    block_size: int = BLOCK_SIZE,
+    name: str = "NixlConnector",
+    role: KVConnectorRole = KVConnectorRole.WORKER,
+):
+    """One side of a NIXL connector for one attention layer, as a server builds it.
 
-    Each call has its own ``VllmConfig``, so its own engine ID.
+    ``name`` is the ``kv_connector`` of the launch: ``NixlConnector`` pulls,
+    ``NixlPushConnector`` pushes. ``role`` picks the worker side or the
+    scheduler side. Each call has its own ``VllmConfig``, so its own engine ID.
     """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
-        NixlConnector,
-    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector
 
     vllm_config = _real_scheduler(output_width=1).vllm_config
     vllm_config.kv_transfer_config = KVTransferConfig(
-        kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="tt"
+        kv_connector=name, kv_role=kv_role, kv_buffer_device="tt"
     )
     vllm_config.cache_config.block_size = block_size
     model_config = vllm_config.model_config
@@ -500,8 +637,10 @@ def _nixl_connector(kv_role: str = "kv_producer", block_size: int = BLOCK_SIZE):
     )
     # The platform config hook installs these in a server.
     _install_tt_nixl_single_rank_patch()
+    _install_tt_nixl_dmabuf_backend_patch()
     _install_tt_nixl_dram_registration_patch()
-    return NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    connector_cls = getattr(connector, name)
+    return connector_cls(vllm_config, role, kv_cache_config)
 
 
 def _dram_layout(
@@ -531,17 +670,27 @@ def _handshake_metadata(connector):
     return msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
 
 
-def _rows(layout: KVDramLayout, reader: KVDramLayout | None = None) -> list[list[int]]:
+def _rows(
+    cluster: Cluster, layout: KVDramLayout, reader: KVDramLayout | None = None
+) -> list[list[int]]:
     """The NIXL descriptor of each region of ``layout``'s one layer.
 
-    A row is ``(bank address, bytes, card, block stride, blocks)``. With
+    A row is ``(address, bytes, 0, block stride, blocks)``: the address is the
+    region's offset past the address ttnn gave its bank's dma-buf. With
     ``reader``, the bytes are those of the reader's region in the same place:
     a pull reads as many bytes as the local region holds.
     """
+    devices = {card: device for device, card in cluster.cards.items()}
     (regions,) = layout.regions.values()
     (sizes,) = (reader or layout).regions.values()
     return [
-        [r.addr, size.block_bytes, r.card, r.block_stride, NUM_BLOCKS]
+        [
+            cluster.dmabufs[devices[r.card], r.addr >> 32].address + _offset(r),
+            size.block_bytes,
+            0,
+            r.block_stride,
+            NUM_BLOCKS,
+        ]
         for r, size in zip(regions, sizes, strict=True)
     ]
 
@@ -580,6 +729,18 @@ class TestNixlConnectorOnTT:
         assert base_worker.get_tensor_model_parallel_rank() == 0
         assert base_worker.get_tensor_model_parallel_world_size() == 1
 
+    def test_the_nixl_backend_is_created_for_dmabuf_memory(self, fake_nixl):
+        connector = _nixl_connector()
+        try:
+            # The CPU cannot read or write the KV's dma-bufs, and NIXL's UCX
+            # backend only keeps it off them when created with this parameter.
+            # The threads are the worker's default.
+            assert connector.connector_worker.nixl_wrapper.backends == {
+                "UCX": {"num_threads": "4", "dmabuf_memory": "true"}
+            }
+        finally:
+            connector.shutdown()
+
     def test_the_nixl_worker_transfers_card_memory(self, fake_nixl):
         connector = _nixl_connector()
         try:
@@ -593,23 +754,36 @@ class TestNixlConnectorOnTT:
         finally:
             connector.shutdown()
 
+    @pytest.mark.parametrize("name", ["NixlConnector", "NixlPushConnector"])
     def test_the_nixl_worker_registers_banks_and_describes_regions(
-        self, fake_nixl, cluster
+        self, fake_nixl, cluster, name
     ):
-        connector = _nixl_connector()
+        connector = _nixl_connector(name=name)
         # Mesh index 0 is device 2 (card 12), index 1 is device 1 (card 11).
         layout = _dram_layout([2, 1])
         try:
             connector.register_kv_caches(layout)
 
             agent = connector.connector_worker.nixl_wrapper
-            # Each bank once, whole, as card memory.
-            assert agent.registered == [
-                ([(*bank, "") for bank in layout.banks], "VRAM")
+            # Each bank once, whole, through the dma-buf ttnn exported for it.
+            assert sorted(cluster.dmabufs) == [
+                (device, bank) for device in (1, 2) for bank in range(BANKS)
             ]
-            # A strided descriptor per region, on that region's card: K's
+            assert agent.registered == [
+                (
+                    [
+                        (b.address, b.size, 0, f"dmabuf_fd={b.fd},offset=0")
+                        for b in cluster.dmabufs.values()
+                    ],
+                    "VRAM",
+                )
+            ]
+            # A strided descriptor per region, in its bank's dma-buf: K's
             # banks on each chip, then V's.
-            assert agent.prepared["NIXL_INIT_AGENT"] == (_rows(layout), "VRAM")
+            assert agent.prepared["NIXL_INIT_AGENT"] == (
+                _rows(cluster, layout),
+                "VRAM",
+            )
             # What the other server learns in the handshake.
             metadata = _handshake_metadata(connector)
             (regions,) = layout.regions.values()
@@ -619,6 +793,22 @@ class TestNixlConnectorOnTT:
             assert metadata.region_names == [LAYER_NAMES[1]] * len(regions)
         finally:
             connector.shutdown()
+
+    def test_shutdown_closes_the_dmabufs_after_deregistering(self, fake_nixl, cluster):
+        connector = _nixl_connector()
+        connector.register_kv_caches(_dram_layout([0]))
+        agent = connector.connector_worker.nixl_wrapper
+        fds = [bank.fd for bank in cluster.dmabufs.values()]
+        # NIXL must let go of a dma-buf before its fd is closed.
+        agent.deregister_memory = lambda descs: [os.fstat(fd) for fd in fds]
+
+        connector.shutdown()
+
+        # Every dma-buf is closed, and with it its fd.
+        assert cluster.dmabufs == {}
+        for fd in fds:
+            with pytest.raises(OSError):
+                os.fstat(fd)
 
     def test_a_decode_worker_reads_each_region_from_the_prefill_cards(
         self, fake_nixl, cluster
@@ -639,13 +829,13 @@ class TestNixlConnectorOnTT:
             agent_name = worker.add_remote_agent(_handshake_metadata(prefill))
 
             # Each read takes the decode region's bytes, from the prefill
-            # region's address and card, block after block at its stride.
+            # region's address, block after block at its stride.
             assert worker.nixl_wrapper.prepared[agent_name] == (
-                _rows(sent, reader=received),
+                _rows(cluster, sent, reader=received),
                 "VRAM",
             )
             assert worker.nixl_wrapper.prepared["NIXL_INIT_AGENT"] == (
-                _rows(received),
+                _rows(cluster, received),
                 "VRAM",
             )
         finally:
@@ -827,3 +1017,505 @@ def test_a_notice_recorded_between_steps_reaches_the_returned_step(async_schedul
 
     assert set(step.num_scheduled_tokens) == {"A"}
     assert step.kv_connector_metadata.loads == {"C": []}
+
+
+PUSH_REGIONS = 2 * BANKS  # K and V, on the 8 banks of one chip
+
+
+def _push_descs(blocks: list[int]) -> list[int]:
+    """Descriptor indices of ``blocks`` in a one-chip ``_dram_layout``: each
+    region lists ``NUM_BLOCKS`` blocks, region after region."""
+    return [
+        region * NUM_BLOCKS + block
+        for region in range(PUSH_REGIONS)
+        for block in blocks
+    ]
+
+
+def _wait_for(condition, seconds: float = 5.0) -> None:
+    """Wait for something the worker's writer thread does."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("the writer thread did not get there in time")
+        time.sleep(0.001)
+
+
+@pytest.fixture
+def push_pair(fake_nixl, cluster):
+    """A prefill and a decode ``NixlPushConnector`` worker, on devices 0 and 1.
+
+    A handshake between the two skips the socket: each worker takes the
+    other's handshake metadata straight from it.
+    """
+    pair = {}
+
+    def build(install=lambda: None):
+        install()
+        prefill = _nixl_connector("kv_producer", name="NixlPushConnector")
+        decode = _nixl_connector("kv_consumer", name="NixlPushConnector")
+        prefill.register_kv_caches(_dram_layout([0]))
+        decode.register_kv_caches(_dram_layout([1]))
+        pair.update({prefill.engine_id: prefill, decode.engine_id: decode})
+        for connector in (prefill, decode):
+            worker = connector.connector_worker
+            worker._nixl_handshake = partial(_handshake_without_socket, worker, pair)
+        return prefill, decode
+
+    yield build
+    for connector in pair.values():
+        connector.shutdown()
+
+
+def _handshake_without_socket(
+    worker,
+    pair,
+    host,
+    port,
+    tp_size,
+    engine_id,
+    dcp_size=1,
+    pp_size=1,
+    notif_agents_only=False,
+):
+    """What ``_nixl_handshake`` returns, with the other worker's metadata."""
+    metadata = _handshake_metadata(pair[engine_id])
+    if notif_agents_only:
+        name = worker._add_notif_only_remote_agent(metadata, tp_size)
+    else:
+        name = worker.add_remote_agent(metadata, 0, tp_size)
+    return {(0, 0): name}, 0.0
+
+
+def _registration(prefill, decode, request_id: str, blocks: list[int]) -> dict:
+    """What the decode scheduler stores for ``request_id``: fill these blocks."""
+    return {
+        "request_id": request_id,
+        "decode_engine_id": decode.engine_id,
+        "decode_host": "localhost",
+        "decode_port": 0,
+        "decode_tp_size": 1,
+        "local_block_ids": (blocks,),
+        "remote_engine_id": prefill.engine_id,
+        "remote_host": "localhost",
+        "remote_port": 0,
+        "remote_tp_size": 1,
+        "remote_pp_size": 1,
+    }
+
+
+def test_a_push_writes_the_finished_request_into_the_registered_blocks(push_pair):
+    """vLLM's push connector on TT, start to end: the decode worker sends its
+    registration, the prefill worker writes its blocks of the request into
+    the registered ones, and the write tells the decode worker it is done."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    prefill, decode = push_pair()
+    registered = NixlConnectorMetadata()
+    registered.push_registrations = {
+        "cmpl-A-0-0000000d": _registration(prefill, decode, "cmpl-A-0-0000000d", [2, 0])
+    }
+    finished = NixlConnectorMetadata()
+    finished.push_finished_blocks = {"cmpl-A-0-0000000a": ([1, 3],)}
+
+    decode.connector_worker.start_load_kv(registered)
+    prefill.connector_worker.start_load_kv(finished)
+
+    agent = prefill.connector_worker.nixl_wrapper
+    _wait_for(lambda: agent.transfers)
+    assert agent.transfers == [
+        FakeTransfer(
+            "WRITE",
+            to=decode.connector_worker.nixl_wrapper.name,
+            local=_push_descs([1, 3]),
+            remote=_push_descs([2, 0]),
+            notif=b"cmpl-A-0-0000000d:1",
+        )
+    ]
+
+
+def _chunked_push_scheduler():
+    """The scheduler side of a prefill server's push connector, as the plugin
+    builds it for a ``NixlPushConnector`` launch."""
+    _install_tt_nixl_chunked_push_patch()
+    connector = _nixl_connector(
+        name="NixlPushConnector", role=KVConnectorRole.SCHEDULER
+    )
+    return connector.connector_scheduler
+
+
+def _prefill_request(request_id: str, blocks: int, remote_decode: bool = True):
+    """What the push scheduler reads of a request whose prompt takes ``blocks``
+    blocks, the last one not full."""
+    return SimpleNamespace(
+        request_id=request_id,
+        kv_transfer_params={"do_remote_decode": remote_decode},
+        num_prompt_tokens=blocks * BLOCK_SIZE - 3,
+        num_computed_tokens=0,
+    )
+
+
+def _prefill_step(scheduler, request, blocks: list[int], *, first_step: bool):
+    """One engine step that fills ``blocks`` for ``request``; returns the
+    connector metadata of the step.
+
+    As in vLLM's scheduler output, a request's first step (also its first
+    after a preemption) carries its block list as a new request's, and a
+    later step as a cached request's new blocks.
+    """
+    tokens = min(
+        len(blocks) * BLOCK_SIZE,
+        request.num_prompt_tokens - request.num_computed_tokens,
+    )
+    new, cached = [], SimpleNamespace(req_ids=[], new_block_ids=[], resumed_req_ids=[])
+    if first_step:
+        scheduler.update_state_after_alloc(request, None, 0)
+        new = [SimpleNamespace(req_id=request.request_id, block_ids=(blocks,))]
+    else:
+        cached.req_ids, cached.new_block_ids = [request.request_id], [(blocks,)]
+    meta = scheduler.build_connector_meta(
+        SimpleNamespace(
+            scheduled_new_reqs=new,
+            scheduled_cached_reqs=cached,
+            num_scheduled_tokens={request.request_id: tokens},
+        )
+    )
+    request.num_computed_tokens += tokens
+    return meta
+
+
+class TestChunkedPushScheduler:
+    """The prefill scheduler lists the blocks each step fills."""
+
+    def test_each_step_lists_its_blocks_and_where_they_are_in_the_prompt(self):
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+
+        first = _prefill_step(scheduler, request, [7, 2], first_step=True)
+        second = _prefill_step(scheduler, request, [9, 4], first_step=False)
+        last = _prefill_step(scheduler, request, [1], first_step=False)
+
+        assert first.push_chunks == {"A": PushChunk(0, [7, 2], total=5)}
+        assert second.push_chunks == {"A": PushChunk(2, [9, 4], total=5)}
+        assert last.push_chunks == {"A": PushChunk(4, [1], total=5)}
+        # With its last chunk listed, the scheduler keeps nothing of the request.
+        assert scheduler._reqs_need_save == {}
+        assert scheduler._blocks_listed == {}
+
+    def test_a_preempted_request_is_listed_from_its_start_again(self):
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+        _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        # Preempted: its blocks are freed and it prefills again, into others.
+        request.num_computed_tokens = 0
+        again = _prefill_step(scheduler, request, [3, 8], first_step=True)
+
+        assert again.push_chunks == {"A": PushChunk(0, [3, 8], total=5)}
+
+    def test_a_request_that_is_decoded_here_lists_nothing(self):
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5, remote_decode=False)
+
+        step = _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        assert step.push_chunks == {}
+
+    def test_a_launch_with_an_obstacle_lists_nothing(self, monkeypatch):
+        from vllm_tt_plugin import kv_push
+
+        monkeypatch.setattr(
+            kv_push, "chunked_push_obstacle", lambda *_: "chunks split blocks"
+        )
+        scheduler = _chunked_push_scheduler()
+        request = _prefill_request("A", blocks=5)
+
+        step = _prefill_step(scheduler, request, [7, 2], first_step=True)
+
+        # Upstream's behavior: nothing is sent before the prefill ends.
+        assert scheduler.push_chunks_obstacle == "chunks split blocks"
+        assert step.push_chunks == {}
+        assert scheduler._reqs_need_save == {}
+
+
+PREFILL_REQUEST = "cmpl-A-0-0000000a"  # the same request on the prefill server
+DECODE_REQUEST = "cmpl-A-0-0000000d"  # and on the decode server
+PROMPT_BLOCKS = [3, 1, 2, 0]  # the prefill server's blocks of a 4-block prompt
+DONE = DECODE_REQUEST.encode() + b":1"  # what tells the decode server it has the KV
+
+
+@pytest.fixture
+def chunked_pair(push_pair):
+    """A push pair built with the plugin's chunked push classes; the prefill
+    worker is connected to the decode worker."""
+    prefill, decode = push_pair(_install_tt_nixl_chunked_push_patch)
+    worker = prefill.connector_worker
+    worker._ensure_handshake(decode.engine_id, "localhost", 0, 1)
+    _wait_for(lambda: decode.engine_id in worker._remote_agents)
+    return prefill, decode
+
+
+def _register(prefill, decode, blocks: list[int]) -> dict:
+    """The decode server's registration, as it waits in the prefill worker."""
+    registration = _registration(prefill, decode, DECODE_REQUEST, blocks)
+    prefill.connector_worker._pending_d_registrations[DECODE_REQUEST] = registration
+    return registration
+
+
+def _chunk(prefill, first: int, blocks: list[int]) -> None:
+    """The writer thread's call for the chunk a step hands over."""
+    from vllm_tt_plugin.kv_push import PushChunk
+
+    chunk = PushChunk(first, blocks, total=len(PROMPT_BLOCKS))
+    prefill.connector_worker._do_start_push_kv(
+        PREFILL_REQUEST, (blocks,), {"chunk": chunk}
+    )
+
+
+def _finish(prefill, registration: dict) -> None:
+    """The writer thread's call when the prefill has ended: upstream's final write."""
+    prefill.connector_worker._do_start_push_kv(
+        PREFILL_REQUEST, (PROMPT_BLOCKS,), registration
+    )
+
+
+def _written(prefill) -> list[tuple[list[int], list[int], bytes]]:
+    """Per write the prefill worker started: its blocks, the decode worker's
+    blocks they go into, and the notification."""
+    writes = []
+    for transfer in prefill.connector_worker.nixl_wrapper.transfers:
+        local = transfer.local[: len(transfer.local) // PUSH_REGIONS]
+        remote = transfer.remote[: len(transfer.remote) // PUSH_REGIONS]
+        # Every region of the block, on both sides.
+        assert transfer.operation == "WRITE"
+        assert transfer.local == _push_descs(local)
+        assert transfer.remote == _push_descs(remote)
+        writes.append((local, remote, transfer.notif))
+    return writes
+
+
+class TestChunkedPushWorker:
+    """The prefill worker writes a step's blocks when the step has run."""
+
+    def test_a_chunk_goes_into_the_registered_blocks_at_the_same_place(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2])
+
+        # No notification: the decode server must wait for the rest.
+        assert _written(prefill) == [([3, 1], [0, 2], b""), ([2], [1], b"")]
+        # Upstream's final write finds the registration where it left it.
+        assert DECODE_REQUEST in prefill.connector_worker._pending_d_registrations
+
+    def test_a_step_hands_its_chunks_to_the_writer_thread(self, chunked_pair):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlConnectorMetadata,
+        )
+
+        from vllm_tt_plugin.kv_push import PushChunk
+
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+        metadata = NixlConnectorMetadata()
+        metadata.push_chunks = {PREFILL_REQUEST: PushChunk(0, [3, 1], total=4)}
+
+        prefill.connector_worker.start_load_kv(metadata)
+
+        _wait_for(lambda: prefill.connector_worker.nixl_wrapper.transfers)
+        assert _written(prefill) == [([3, 1], [0, 2], b"")]
+
+    def test_blocks_wait_for_a_late_registration(self, chunked_pair):
+        prefill, decode = chunked_pair
+
+        _chunk(prefill, 0, [3, 1])
+        assert _written(prefill) == []
+
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 2, [2])
+        assert _written(prefill) == [([3, 1, 2], [0, 2, 1], b"")]
+
+    def test_blocks_wait_while_the_decode_server_is_being_connected(self, push_pair):
+        prefill, decode = push_pair(_install_tt_nixl_chunked_push_patch)
+        worker = prefill.connector_worker
+        _register(prefill, decode, [0, 2, 1, 3])
+
+        # This call starts the handshake, in the background.
+        _chunk(prefill, 0, [3, 1])
+        assert _written(prefill) == []
+
+        _wait_for(lambda: decode.engine_id in worker._remote_agents)
+        _chunk(prefill, 2, [2])
+        assert _written(prefill) == [([3, 1, 2], [0, 2, 1], b"")]
+
+    @pytest.mark.parametrize(
+        ("registered", "writes"),
+        [
+            # Decode holds prompt block 0: only block 1 of the first chunk goes.
+            ([2, 1, 3], [([1], [2], b""), ([2], [1], b"")]),
+            # Decode holds prompt blocks 0 and 1: the first chunk is skipped.
+            ([1, 3], [([2], [1], b"")]),
+        ],
+        ids=["one block held", "a whole chunk held"],
+    )
+    def test_blocks_the_decode_server_holds_are_skipped(
+        self, chunked_pair, registered, writes
+    ):
+        """On a prefix cache hit the decode server registers only the blocks
+        it lacks, the end of the prompt."""
+        prefill, decode = chunked_pair
+        _register(prefill, decode, registered)
+
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2])
+
+        assert _written(prefill) == writes
+
+    def test_a_preempted_request_is_sent_from_its_start_again(self, chunked_pair):
+        prefill, decode = chunked_pair
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        # The request lost blocks 3 and 1 and computes the prompt again.
+        _chunk(prefill, 0, [2, 0])
+
+        assert _written(prefill)[-1] == ([2, 0], [0, 2], b"")
+
+    def test_the_final_write_starts_when_the_chunk_writes_have_ended(
+        self, chunked_pair
+    ):
+        """The final write tells the decode server its KV is complete, so no
+        chunk write may still be running."""
+        prefill, decode = chunked_pair
+        agent = prefill.connector_worker.nixl_wrapper
+        agent.polls_until_done = 3
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        (chunk_write,) = agent.transfers
+        ended_before = []
+        make_prepped_xfer = agent.make_prepped_xfer
+
+        def record_then_make(*args, **kwargs):
+            ended_before.append(chunk_write.done)
+            return make_prepped_xfer(*args, **kwargs)
+
+        agent.make_prepped_xfer = record_then_make
+
+        _finish(prefill, registration)
+
+        assert ended_before == [True]
+        assert _written(prefill)[-1][2] == DONE
+        assert prefill.connector_worker._pushes == {}
+
+
+class TestChunkedPushFinalWrite:
+    """Upstream's final write sends what the chunk writes did not."""
+
+    def test_the_final_write_sends_only_the_unsent_blocks(self, chunked_pair):
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [([3, 1], [0, 2], b""), ([2, 0], [1, 3], DONE)]
+
+    def test_the_final_write_sends_the_last_block_when_none_is_unsent(
+        self, chunked_pair
+    ):
+        # Upstream sends no notification for an empty write, and the decode
+        # server would wait for its KV until the request expires.
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2, 0])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill)[-1] == ([0], [3], DONE)
+
+    def test_the_final_write_sends_every_block_after_a_failed_chunk_write(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        registration = _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        prefill.connector_worker.nixl_wrapper.fail_transfers = True
+
+        _finish(prefill, registration)
+
+        assert _written(prefill)[-1] == (PROMPT_BLOCKS, [0, 2, 1, 3], DONE)
+
+    def test_the_final_write_sends_every_block_when_no_chunk_was_written(
+        self, chunked_pair
+    ):
+        prefill, decode = chunked_pair
+        # The registration arrives when the prefill has ended.
+        _chunk(prefill, 0, [3, 1])
+        _chunk(prefill, 2, [2, 0])
+
+        _finish(prefill, _registration(prefill, decode, DECODE_REQUEST, [0, 2, 1, 3]))
+
+        assert _written(prefill) == [(PROMPT_BLOCKS, [0, 2, 1, 3], DONE)]
+
+    def test_the_final_write_skips_blocks_the_decode_server_holds(self, chunked_pair):
+        prefill, decode = chunked_pair
+        # The decode server holds prompt block 0 and registered the other three.
+        registration = _register(prefill, decode, [2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+
+        _finish(prefill, registration)
+
+        assert _written(prefill) == [([1], [2], b""), ([2, 0], [1, 3], DONE)]
+
+
+class TestChunkedPushCleanup:
+    """A prefill that gets no final write leaves nothing in the worker."""
+
+    def test_a_cancelled_prefill_is_forgotten_when_its_chunk_writes_have_ended(
+        self, chunked_pair
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlConnectorMetadata,
+        )
+
+        prefill, decode = chunked_pair
+        worker = prefill.connector_worker
+        worker.nixl_wrapper.polls_until_done = 3
+        _register(prefill, decode, [0, 2, 1, 3])
+        _chunk(prefill, 0, [3, 1])
+        (chunk_write,) = worker.nixl_wrapper.transfers
+        # The scheduler lists a request aborted before its prefill ended here.
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_not_processed = {PREFILL_REQUEST}
+
+        worker.start_load_kv(metadata)
+
+        _wait_for(lambda: worker._pushes == {})
+        assert chunk_write.done
+
+    def test_a_prefill_no_decode_server_asked_for_is_forgotten_when_it_expires(
+        self, chunked_pair
+    ):
+        prefill, _ = chunked_pair
+        worker = prefill.connector_worker
+        _chunk(prefill, 0, [3, 1])
+        assert PREFILL_REQUEST in worker._pushes
+        # The prefill ended, and its blocks were held for a decode server
+        # until a moment ago.
+        worker._reqs_to_process.add(PREFILL_REQUEST)
+        worker._reqs_to_send[PREFILL_REQUEST] = time.perf_counter() - 1
+
+        results = worker.get_transfer_results()
+
+        assert results.finished_sending == {PREFILL_REQUEST}
+        _wait_for(lambda: worker._pushes == {})

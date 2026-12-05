@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 """``TTPlatform.check_and_update_config`` run inside a real ``VllmConfig``."""
 
+from unittest.mock import patch
+
 import pytest
+import torch
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -12,12 +15,11 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.kv_transfer import KVTransferConfig
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from tests.test_block_scheduler import (
-    LOCAL_MODEL_CONFIG,
-    _ResumingStubModel,
-    _stub_model_resolution,
-)
+from tests.support.platform import ResumingStubModel, stub_model_resolution
+from tests.test_block_scheduler import LOCAL_MODEL_CONFIG, _stub_model_resolution
+from vllm_tt_plugin.config import get_tt_supports_multimodal_prefill_resume
 
 
 def test_the_tt_class_decides_multimodal_input_support(monkeypatch):
@@ -55,6 +57,141 @@ def test_the_tt_class_decides_multimodal_input_support(monkeypatch):
     assert config.model_config.supports_multimodal_inputs is False
 
 
+def _launch(
+    monkeypatch, *, mamba: bool, multimodal: bool, capabilities: dict | None = None
+) -> VllmConfig:
+    """A launch with prefix caching and chunked prefill of a TT model class
+    that declares both, and ``capabilities``, for an architecture vLLM gives a
+    Mamba cache config.
+
+    The class's ``get_kv_cache_spec`` returns an attention layer and, with
+    ``mamba``, a ``MambaSpec`` layer. ``multimodal`` makes the launch accept
+    multimodal input.
+    """
+
+    class Model:
+        model_capabilities = {
+            "supports_prefix_caching": True,
+            "supports_chunked_prefill": True,
+            **(capabilities or {}),
+        }
+
+        @staticmethod
+        def get_kv_cache_spec(_vllm_config):
+            specs = {
+                "model.layers.0.self_attn": FullAttentionSpec(
+                    block_size=1024, num_kv_heads=2, head_size=8, dtype=torch.float16
+                )
+            }
+            if mamba:
+                specs["model.layers.1.linear_attn"] = MambaSpec(
+                    block_size=1024,
+                    shapes=((3, 8),),
+                    dtypes=(torch.float16,),
+                    mamba_cache_mode="align",
+                )
+            return specs
+
+    monkeypatch.setattr(
+        ModelConfig, "is_multimodal_model", property(lambda self: multimodal)
+    )
+    monkeypatch.setattr(
+        ModelConfig, "_supports_multimodal_inputs", lambda self: multimodal
+    )
+    model_config = ModelConfig(
+        model=str(LOCAL_MODEL_CONFIG),
+        dtype="float16",
+        seed=42,
+        skip_tokenizer_init=True,
+    )
+    with (
+        _stub_model_resolution(),
+        patch(
+            "vllm.model_executor.model_loader.utils.get_model_architecture",
+            return_value=(Model, None),
+        ),
+    ):
+        return VllmConfig(
+            model_config=model_config,
+            scheduler_config=SchedulerConfig(
+                max_model_len=model_config.max_model_len,
+                is_encoder_decoder=False,
+                enable_chunked_prefill=True,
+                max_num_batched_tokens=2048,
+            ),
+            cache_config=CacheConfig(
+                block_size=1024,
+                enable_prefix_caching=True,
+                mamba_block_size=1024,
+                mamba_cache_mode="align",
+            ),
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("supported", [False, True, None])
+def test_multimodal_launch_of_a_mamba_model_keeps_align_and_chunking(
+    monkeypatch, supported
+):
+    """The launch keeps both features for text whatever the model declares
+    for supports_multimodal_prefill_resume; the platform stores the
+    declaration, True when absent, for TTScheduler and the frontend."""
+    config = _launch(
+        monkeypatch,
+        mamba=True,
+        multimodal=True,
+        capabilities=(
+            None
+            if supported is None
+            else {"supports_multimodal_prefill_resume": supported}
+        ),
+    )
+
+    assert config.cache_config.enable_prefix_caching is True
+    assert config.cache_config.mamba_cache_mode == "align"
+    assert config.scheduler_config.enable_chunked_prefill is True
+    # VllmConfig.validate_block_size rejects the flag in mode align.
+    assert config.scheduler_config.disable_chunked_mm_input is False
+    assert get_tt_supports_multimodal_prefill_resume(config) is (supported is not False)
+
+
+def test_a_non_boolean_multimodal_prefill_resume_is_rejected(monkeypatch):
+    with pytest.raises(
+        ValueError,
+        match=r"model_capabilities\['supports_multimodal_prefill_resume'\] as a "
+        "boolean, got 0",
+    ):
+        _launch(
+            monkeypatch,
+            mamba=True,
+            multimodal=True,
+            capabilities={"supports_multimodal_prefill_resume": 0},
+        )
+
+
+def test_text_only_launch_of_a_mamba_model_keeps_align_and_chunking(monkeypatch):
+    config = _launch(monkeypatch, mamba=True, multimodal=False)
+
+    assert config.cache_config.enable_prefix_caching is True
+    assert config.cache_config.mamba_cache_mode == "align"
+    assert config.scheduler_config.enable_chunked_prefill is True
+    # VllmConfig.validate_block_size rejects the flag in mode align.
+    assert config.scheduler_config.disable_chunked_mm_input is False
+
+
+def test_multimodal_launch_of_a_model_without_mamba_spec_is_unchanged(monkeypatch):
+    """A model class whose recurrent state is not declared through MambaSpec
+    keeps both features and vLLM's multimodal chunking rule."""
+    config = _launch(monkeypatch, mamba=False, multimodal=True)
+
+    assert config.cache_config.enable_prefix_caching is True
+    assert config.cache_config.mamba_cache_mode == "align"
+    assert config.scheduler_config.enable_chunked_prefill is True
+    assert config.scheduler_config.disable_chunked_mm_input is True
+    assert get_tt_supports_multimodal_prefill_resume(config) is True
+
+
 def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
     """A launch with ``--kv-transfer-config`` of a model that resumes prefills."""
     model_config = ModelConfig(
@@ -63,7 +200,7 @@ def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
         seed=42,
         skip_tokenizer_init=True,
     )
-    with _stub_model_resolution(_ResumingStubModel):
+    with stub_model_resolution(ResumingStubModel):
         return VllmConfig(
             model_config=model_config,
             scheduler_config=SchedulerConfig(
@@ -79,13 +216,20 @@ def _kv_transfer_launch(kv_transfer_config: KVTransferConfig) -> VllmConfig:
 
 @pytest.mark.parametrize(
     ("connector", "patched"),
-    [("NixlConnector", True), ("ExampleConnector", False)],
+    [
+        ("NixlConnector", True),
+        ("NixlPushConnector", True),
+        ("ExampleConnector", False),
+    ],
 )
-def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched):
-    """The worker is rank 0 of 1 and registers a ``KVDramLayout``."""
+def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched, monkeypatch):
+    """The worker is rank 0 of 1, creates its UCX backend for dma-buf memory
+    and registers a ``KVDramLayout``."""
     from vllm.distributed import parallel_state
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
 
+    # Without NIXL installed there is no agent class to patch.
+    monkeypatch.setattr(base_worker, "NixlWrapper", object)
     _kv_transfer_launch(
         KVTransferConfig(
             kv_connector=connector, kv_role="kv_producer", kv_buffer_device="tt"
@@ -98,6 +242,34 @@ def test_only_a_nixl_launch_patches_the_nixl_worker(connector, patched):
     ):
         unchanged = getattr(base_worker, name) is getattr(parallel_state, name)
         assert unchanged is not patched
+    assert hasattr(base_worker.NixlWrapper, "upstream") is patched
     worker_cls = base_worker.NixlBaseConnectorWorker
-    for name in ("register_kv_caches", "_build_fa_local", "_build_fa_remote"):
+    for name in ("register_kv_caches", "add_remote_agent", "shutdown"):
         assert hasattr(getattr(worker_cls, name), "upstream") is patched
+
+
+@pytest.mark.parametrize(
+    ("connector", "chunked"), [("NixlPushConnector", True), ("NixlConnector", False)]
+)
+def test_only_a_push_launch_builds_the_chunked_push_classes(
+    connector, chunked, monkeypatch
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+        connector as nixl_connector,
+    )
+
+    from vllm_tt_plugin.kv_push import ChunkedPushScheduler, ChunkedPushWorker
+
+    # Without NIXL installed there is no agent class to patch.
+    monkeypatch.setattr(base_worker, "NixlWrapper", object)
+    _kv_transfer_launch(
+        KVTransferConfig(
+            kv_connector=connector, kv_role="kv_producer", kv_buffer_device="tt"
+        )
+    )
+
+    scheduler_cls = nixl_connector.NixlPushConnectorScheduler
+    assert (scheduler_cls is ChunkedPushScheduler) is chunked
+    worker_cls = nixl_connector.NixlPushConnectorWorker
+    assert (worker_cls is ChunkedPushWorker) is chunked
