@@ -42,6 +42,9 @@ class FakeKVCache:
         tensor.
     device_ids
         The ttnn device ID of each chip, in mesh order.
+    mesh
+        The mesh ``device()`` returns, which reports its chip count and device
+        IDs.
     """
 
     dtype = ttnn.bfloat8_b
@@ -67,13 +70,14 @@ class FakeKVCache:
         ]
         self.address = address
         self.device_ids = list(range(chips))
-
-    def device(self) -> SimpleNamespace:
-        """The mesh, which reports its chip count and device IDs."""
-        return SimpleNamespace(
+        self.mesh = SimpleNamespace(
             get_num_devices=lambda: len(self.chips),
             get_device_ids=lambda: self.device_ids,
         )
+
+    def device(self) -> SimpleNamespace:
+        """The mesh, the same object on every call, as a ttnn tensor's."""
+        return self.mesh
 
     def buffer_address(self) -> int:
         """The buffer address, as on every chip of a ttnn mesh tensor."""
@@ -123,6 +127,8 @@ class FakeDramBankDmabuf:
     ----------
     exports
         Where the object records itself while open, by ``(device ID, bank ID)``.
+    mesh_device
+        The mesh device tt-metal looks ``device_id`` up through.
     device_id, bank_id
         The exported bank.
     size
@@ -130,6 +136,8 @@ class FakeDramBankDmabuf:
 
     Attributes
     ----------
+    mesh_device
+        The mesh device the object was created with.
     fd
         A real descriptor, so a test can see it closed; -1 after ``close``.
     address
@@ -141,10 +149,12 @@ class FakeDramBankDmabuf:
     def __init__(
         self,
         exports: dict[tuple[int, int], "FakeDramBankDmabuf"],
+        mesh_device: SimpleNamespace,
         device_id: int,
         bank_id: int,
         size: int,
     ) -> None:
+        self.mesh_device = mesh_device
         self.fd = os.open(os.devnull, os.O_RDONLY)
         self.address = (0x7000 + device_id * BANKS + bank_id) << 32
         self.size = size
@@ -205,9 +215,13 @@ def fake_cluster(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Cluster:
         raising=False,
     )
 
-    def export(device_id: int, bank_id: int) -> FakeDramBankDmabuf:
+    def export(
+        mesh_device: SimpleNamespace, device_id: int, bank_id: int
+    ) -> FakeDramBankDmabuf:
         size = cluster.banks[device_id][bank_id]["bank_size"]
-        return FakeDramBankDmabuf(cluster.dmabufs, device_id, bank_id, size)
+        return FakeDramBankDmabuf(
+            cluster.dmabufs, mesh_device, device_id, bank_id, size
+        )
 
     monkeypatch.setattr(
         ttnn._ttnn.operations.experimental, "DramBankDmabuf", export, raising=False

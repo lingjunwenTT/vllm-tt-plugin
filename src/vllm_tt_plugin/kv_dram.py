@@ -74,10 +74,15 @@ class KVDramLayout(NamedTuple):
         ``(bank_id << 32, bank_size, card)`` of every bank that holds a region,
         each once, in order of first use. NIXL registers whole banks, each
         through its dma-buf.
+    mesh_device
+        The mesh device of the KV tensors, or ``None`` for a layout without
+        KV. tt-metal exports a bank's dma-buf from the context this device was
+        opened on.
     """
 
     regions: dict[str, list[DramRegion]]
     banks: list[tuple[int, int, int]]
+    mesh_device: "ttnn.MeshDevice | None"
 
 
 def kv_dram_layout(
@@ -133,12 +138,14 @@ def kv_dram_layout(
     cards = card_by_device()
     regions: dict[str, list[DramRegion]] = {}
     banks: dict[tuple[int, int], tuple[int, int, int]] = {}
+    mesh_device = None
     for name, layer_parts in layout.layers.items():
         regions[name] = []
         for part in layer_parts:
             subparts, block_stride = _block_in_bank(name, part, parts)
             block_bytes = block_stride // subparts
-            device_ids = part.tensor.device().get_device_ids()
+            mesh_device = part.tensor.device()
+            device_ids = mesh_device.get_device_ids()
             address = part.tensor.buffer_address()
             for shard in part.shards:
                 device_id, card, table = _shard_chip(name, shard, device_ids, cards)
@@ -168,7 +175,7 @@ def kv_dram_layout(
                     for subpart in range(subparts)
                     for bank in table
                 ]
-    return KVDramLayout(regions, list(banks.values()))
+    return KVDramLayout(regions, list(banks.values()), mesh_device)
 
 
 def _block_in_bank(name: str, part: KVPart, parts: int | None) -> tuple[int, int]:

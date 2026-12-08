@@ -968,7 +968,9 @@ def _install_tt_nixl_dram_registration_patch() -> None:
         # By (card, bank ID): the bank's exported dma-buf.
         devices = {card: device for device, card in card_by_device().items()}
         self.tt_dram_banks = {
-            (card, addr >> 32): dram_bank_dmabuf(devices[card], addr >> 32)
+            (card, addr >> 32): dram_bank_dmabuf(
+                layout.mesh_device, devices[card], addr >> 32
+            )
             for addr, _, card in layout.banks
         }
         num_blocks = self.kv_cache_config.num_blocks

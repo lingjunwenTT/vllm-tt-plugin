@@ -768,6 +768,10 @@ class TestNixlConnectorOnTT:
             assert sorted(cluster.dmabufs) == [
                 (device, bank) for device in (1, 2) for bank in range(BANKS)
             ]
+            # tt-metal finds each bank's device through the KV's mesh device.
+            assert {id(b.mesh_device) for b in cluster.dmabufs.values()} == {
+                id(layout.mesh_device)
+            }
             assert agent.registered == [
                 (
                     [

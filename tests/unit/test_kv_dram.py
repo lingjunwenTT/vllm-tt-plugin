@@ -160,6 +160,14 @@ class TestRegions:
             (bank << 32, BANK_SIZE, card) for card in (13, 10) for bank in range(BANKS)
         ]
 
+    def test_the_layout_names_the_mesh_device_of_its_kv(self, cluster):
+        """tt-metal exports a bank through the mesh device of the KV tensors."""
+        cache = _cache(heads=1, chips=1)
+
+        layout = kv_dram_layout(KVLayout({LAYER: (_split(cache),)}), BLOCKS)
+
+        assert layout.mesh_device is cache.device()
+
 
 class TestRefusals:
     """KV that NIXL cannot move as one range per bank is refused."""
